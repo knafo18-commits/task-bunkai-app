@@ -32,7 +32,14 @@ export default function Home() {
       TASKS.forEach((t: Record<string, unknown>) => {
         const sel = t.id === selectedTaskId;
         html += `
-          <div class="task-card${sel?' selected':''}" onclick="window.__selectTask('${t.id}')">
+          <div class="task-card${sel?' selected':''}"
+               draggable="true" data-task-id="${t.id}"
+               ondragstart="window.__onDragStart(event)"
+               ondragover="window.__onDragOver(event)"
+               ondragleave="window.__onDragLeave(event)"
+               ondragend="window.__onDragEnd(event)"
+               ondrop="window.__onDrop(event)"
+               onclick="window.__selectTask('${t.id}')">
             <div class="task-card-body">
               <div class="task-card-title">${t.title}</div>
             </div>
@@ -45,9 +52,130 @@ export default function Home() {
       wrap.innerHTML = html;
     }
 
+    // ── メッセージ整形（改行・マークダウン→HTML） ───────────────────────────
+    function formatMessage(text: string): string {
+      if (!text) return '';
+      // 既にHTMLタグが含まれている場合はそのまま
+      if (/<(div|button|strong|hr|br)\b/.test(text)) return text;
+      return text
+        .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*(.*?)\*/g, '<em>$1</em>')
+        .replace(/\n/g, '<br>');
+    }
+
+    // ── 過去のアクションボックスを削除（新メッセージ追加前に呼ぶ） ──────────
+    function clearActionBoxes() {
+      document.getElementById('chat-body')?.querySelectorAll('.action-box').forEach(el => el.remove());
+    }
+
+    // ── CSV エクスポート ──────────────────────────────────────────────────
+    function exportToCsv() {
+      const statusMap: Record<string,string> = { designing:'設計中', trialing:'試行中', operating:'運用中' };
+      const phaseMap: Record<number,string> = { 1:'フェーズ1:現状整理', 2:'フェーズ2:改善設計', 3:'フェーズ3:試行' };
+      const headers = ['タスクID','タイトル','ステータス','ステージ','フェーズ','最終更新'];
+      const rows = TASKS.map((t: Record<string,unknown>) => [
+        t.id, t.title,
+        statusMap[t.status as string] || t.status,
+        t.stage,
+        phaseMap[stageToPhase(t.stage as number)] || '',
+        t.updatedAt,
+      ]);
+      const csv = [headers, ...rows]
+        .map(row => row.map(c => `"${String(c??'').replace(/"/g,'""')}"`).join(','))
+        .join('\r\n');
+      const blob = new Blob(['\uFEFF'+csv], { type:'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AI業務改善_${new Date().toLocaleDateString('ja-JP').replace(/\//g,'')}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    // ── ドラッグ＆ドロップ（タスク並び替え） ──────────────────────────────
+    let dragSrcId = '';
+    function onDragStart(e: DragEvent) {
+      dragSrcId = (e.currentTarget as HTMLElement).dataset.taskId || '';
+      (e.currentTarget as HTMLElement).style.opacity = '0.45';
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+    }
+    function onDragOver(e: DragEvent) {
+      e.preventDefault();
+      (e.currentTarget as HTMLElement).classList.add('drag-over');
+    }
+    function onDragLeave(e: DragEvent) {
+      (e.currentTarget as HTMLElement).classList.remove('drag-over');
+    }
+    function onDragEnd(e: DragEvent) {
+      (e.currentTarget as HTMLElement).style.opacity = '1';
+      document.querySelectorAll('.task-card').forEach(c => c.classList.remove('drag-over'));
+    }
+    function onDrop(e: DragEvent) {
+      e.stopPropagation();
+      (e.currentTarget as HTMLElement).classList.remove('drag-over');
+      (e.currentTarget as HTMLElement).style.opacity = '1';
+      const dropId = (e.currentTarget as HTMLElement).dataset.taskId || '';
+      if (!dragSrcId || !dropId || dragSrcId === dropId) return;
+      const si = TASKS.findIndex((t:Record<string,unknown>) => t.id === dragSrcId);
+      const di = TASKS.findIndex((t:Record<string,unknown>) => t.id === dropId);
+      if (si < 0 || di < 0) return;
+      const [moved] = TASKS.splice(si, 1);
+      TASKS.splice(di, 0, moved);
+      renderTaskList();
+    }
+
+    // ── 試行結果記録 ─────────────────────────────────────────────────────
+    function submitTrialResult(btnEl: HTMLElement) {
+      const area = btnEl.closest('.trial-form-wrap') as HTMLElement | null
+                   || document.getElementById('trial-input-area');
+      if (!area) return;
+      const minutesInput = area.querySelector('.trial-minutes') as HTMLInputElement | null;
+      const commentEl    = area.querySelector('.trial-comment')  as HTMLTextAreaElement | null;
+      const activeQuality = area.querySelector('.quality-btn.primary') as HTMLElement | null;
+      const minutes = minutesInput?.value ? parseInt(minutesInput.value) : null;
+      const quality = activeQuality?.textContent?.trim() || '';
+      const comment = commentEl?.value?.trim() || '';
+
+      let summary = '試行結果を記録します。';
+      if (minutes) summary += ` 所要時間: ${minutes}分。`;
+      if (quality) summary += ` 品質評価: ${quality}。`;
+      if (comment) summary += ` 気になった点: ${comment}`;
+
+      const body = document.getElementById('chat-body');
+      if (!body) return;
+      const loadingId = 'trial-ai-' + Date.now();
+      area.outerHTML = `
+        <div class="bubble-row">
+          <div class="avatar user">自</div>
+          <div class="user-msg">${summary}</div>
+        </div>
+        <div class="bubble-row" id="${loadingId}">
+          <div class="avatar ai">AI</div>
+          <div class="ai-msg-wrap"><div class="ai-msg-box" style="color:var(--text-2);">フィードバックを生成中...</div></div>
+        </div>`;
+      body.scrollTop = body.scrollHeight;
+      const task = getTask(selectedTaskId);
+      fetch('/api/chat', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ message: summary, stage: 8, context:{ title: task?.title } }),
+      }).then(r => r.json()).then(data => {
+        const el = document.getElementById(loadingId);
+        if (el) {
+          el.outerHTML = `<div class="bubble-row"><div class="avatar ai">AI</div><div class="ai-msg-wrap"><div class="ai-msg-box">${formatMessage(data.message)}</div></div></div>`;
+          body.scrollTop = body.scrollHeight;
+        }
+      }).catch(() => {
+        const el = document.getElementById(loadingId);
+        if (el) el.outerHTML = '';
+      });
+    }
+
     // ── ステージ別アクションボタン HTML ─────────────────────────────────────
-    function stageActionHtml(stage: number): string {
-      if (stage === 1) return `
+    function stageActionHtml(stage: number, data?: { currentFlow?: unknown[]; improvedFlow?: unknown[] }): string {
+      const hasFlow     = (data?.currentFlow?.length ?? 0) > 0;
+      const hasImproved = (data?.improvedFlow?.length ?? 0) > 0;
+
+      if (stage === 1 && hasFlow) return `
         <div class="action-box">
           <div class="action-hint">右ペインのフロー案を確認してください</div>
           <div class="row">
@@ -59,18 +187,18 @@ export default function Home() {
         <div class="action-box">
           <div class="action-hint">現状フローを確定して改善案の検討に進みますか？</div>
           <div class="row">
-            <button class="btn primary" onclick="window.__sendPreset('現状フローを確定します。改善案を提示してください。')">現状フローを確定する</button>
+            <button class="btn primary" onclick="window.__sendPreset('現状フローを確定します。改善案を提示してください。時間短縮を最優先目標とします。')">現状フローを確定する</button>
             <button class="btn secondary" onclick="window.__sendPreset('もう少し修正したいです。')">もう少し修正する</button>
           </div>
         </div>`;
       if (stage === 3) return `
         <div class="action-box">
-          <div class="action-hint">改善案の検討を開始しますか？</div>
+          <div class="action-hint">改善案の検討を開始できます</div>
           <div class="row">
             <button class="btn primary" onclick="window.__sendPreset('改善案を提示してください。時間短縮を最優先目標とします。')">改善案を提示する</button>
           </div>
         </div>`;
-      if (stage >= 4 && stage <= 6) return `
+      if (stage >= 4 && stage <= 6 && hasImproved) return `
         <div class="action-box">
           <div class="action-hint">右ペインの改善後フローを確認してください</div>
           <div class="row">
@@ -345,6 +473,8 @@ export default function Home() {
 
     // ── Compare renderer ──────────────────────────────────────────────────
     function renderCompare(task: Record<string, unknown>) {
+      const summaryKey = `cmp_summary_${task.id}`;
+      const savedSummary = (() => { try { return localStorage.getItem(summaryKey) || ''; } catch { return ''; } })();
       function col(steps: Record<string, unknown>[], title: string, showDiff: boolean) {
         let html = `<div class="compare-col-title">${title}（${steps.length}工程）</div>`;
         steps.forEach((step, i) => {
@@ -363,10 +493,19 @@ export default function Home() {
         });
         return `<div>${html}</div>`;
       }
-      return `<div class="compare-grid">
-        ${col(task.currentFlow as Record<string, unknown>[],  '現状', false)}
-        ${col(task.improvedFlow as Record<string, unknown>[], '改善後', true)}
-      </div>`;
+      return `
+        <div class="compare-summary-box">
+          <div class="meta-label" style="margin-bottom:6px;">改善の全体像</div>
+          <textarea
+            class="compare-summary-input"
+            placeholder="改善案の概要・狙い・期待効果などを自由に記入..."
+            oninput="try{localStorage.setItem('cmp_summary_${task.id}',this.value)}catch(e){}"
+          >${savedSummary}</textarea>
+        </div>
+        <div class="compare-grid">
+          ${col(task.currentFlow as Record<string, unknown>[],  '現状', false)}
+          ${col(task.improvedFlow as Record<string, unknown>[], '改善後', true)}
+        </div>`;
     }
 
     // ── Render: Flow body ─────────────────────────────────────────────────
@@ -521,31 +660,31 @@ export default function Home() {
       const el = document.getElementById('trial-input-area');
       if (!el) return;
       el.innerHTML = `
-        <div class="bubble-row" style="margin-top:4px;">
+        <div class="bubble-row trial-form-wrap" style="margin-top:4px;">
           <div class="avatar user">自</div>
           <div style="flex:1;">
             <div class="ai-msg-box" style="background:#f9fafb;">
-              <div class="meta-label" style="margin-bottom:10px;">試行 3件目</div>
+              <div class="meta-label" style="margin-bottom:10px;">試行結果を記録する</div>
               <div style="display:flex;flex-direction:column;gap:10px;">
                 <div>
                   <div style="font-size:11px;color:var(--text-2);margin-bottom:5px;">実際の所要時間（任意）</div>
                   <div style="display:flex;align-items:center;gap:6px;">
-                    <input type="number" placeholder="分" style="width:64px;padding:4px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:12px;outline:none;">
+                    <input class="trial-minutes" type="number" placeholder="分" style="width:64px;padding:4px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:12px;outline:none;">
                     <span style="font-size:12px;color:var(--text-2);">分</span>
                   </div>
                 </div>
                 <div>
                   <div style="font-size:11px;color:var(--text-2);margin-bottom:5px;">品質</div>
                   <div class="row">
-                    ${['向上','同程度','低下'].map((l,i)=>`<button class="btn${i===0?' primary':' ghost'}" style="font-size:11px;padding:3px 11px;" onclick="window.__selectQuality(this)">${l}</button>`).join('')}
+                    ${['向上','同程度','低下'].map((l,i)=>`<button class="btn quality-btn${i===0?' primary':' ghost'}" style="font-size:11px;padding:3px 11px;" onclick="window.__selectQuality(this)">${l}</button>`).join('')}
                   </div>
                 </div>
                 <div>
                   <div style="font-size:11px;color:var(--text-2);margin-bottom:5px;">気になった点（任意）</div>
-                  <textarea style="width:100%;padding:7px 10px;border:1px solid #d1d5db;border-radius:7px;font-size:12px;resize:none;min-height:54px;font-family:inherit;outline:none;" placeholder="今回の試行で気になった点を入力..."></textarea>
+                  <textarea class="trial-comment" style="width:100%;padding:7px 10px;border:1px solid #d1d5db;border-radius:7px;font-size:12px;resize:none;min-height:54px;font-family:inherit;outline:none;" placeholder="今回の試行で気になった点を入力..."></textarea>
                 </div>
                 <div style="display:flex;justify-content:flex-end;">
-                  <button class="btn primary" style="font-size:12px;">記録する</button>
+                  <button class="btn primary" style="font-size:12px;" onclick="window.__submitTrialResult(this)">記録する</button>
                 </div>
               </div>
             </div>
@@ -636,7 +775,8 @@ export default function Home() {
       const body = document.getElementById('chat-body');
       if (!body) return;
 
-      // ユーザーメッセージとAIローディングをチャットに追加
+      // 過去のアクションボックスを消してから新メッセージを追加
+      clearActionBoxes();
       const loadingId = 'ai-loading-' + Date.now();
       const safeText = text.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
       body.insertAdjacentHTML('beforeend', `
@@ -677,19 +817,18 @@ export default function Home() {
           }),
         });
         const data = await res.json();
-        const isError = data.message?.startsWith('API応答エラー') || data.message?.startsWith('通信エラー');
-        const actionHtml = isError ? '' : stageActionHtml(newStage);
+        const isError = !data.message || data.message.startsWith('API応答エラー') || data.message.startsWith('通信エラー');
+        const actionHtml = isError ? '' : stageActionHtml(newStage, data);
         const loadingEl = document.getElementById(loadingId);
         if (loadingEl) {
           loadingEl.outerHTML = `
             <div class="bubble-row">
               <div class="avatar ai">AI</div>
               <div class="ai-msg-wrap">
-                <div class="ai-msg-box${isError ? '" style="color:var(--danger)' : ''}">${data.message}${actionHtml}</div>
+                <div class="ai-msg-box${isError ? '" style="color:var(--danger)' : ''}">${formatMessage(data.message)}${actionHtml}</div>
               </div>
             </div>`;
         }
-        // フロー・タイトルの更新があれば右ペインへ反映
         if (!isError) await applyAiFlowUpdate(data);
       } catch {
         const loadingEl = document.getElementById(loadingId);
@@ -733,7 +872,8 @@ export default function Home() {
       const body = document.getElementById('chat-body');
       if (!body) return;
 
-      // ユーザーメッセージ表示とAIローディング
+      // 過去のアクションボックスを削除してからメッセージを追加
+      clearActionBoxes();
       const loadingId = 'ai-loading-' + Date.now();
       const safeText = text.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
       body.innerHTML = `
@@ -776,19 +916,18 @@ export default function Home() {
           }),
         });
         const data = await res.json();
-        const isError = data.message?.startsWith('API応答エラー') || data.message?.startsWith('通信エラー');
-        const actionHtml = isError ? '' : stageActionHtml(newStage);
+        const isError = !data.message || data.message.startsWith('API応答エラー') || data.message.startsWith('通信エラー');
+        const actionHtml = isError ? '' : stageActionHtml(newStage, data);
         const loadingEl = document.getElementById(loadingId);
         if (loadingEl) {
           loadingEl.outerHTML = `
             <div class="bubble-row">
               <div class="avatar ai">AI</div>
               <div class="ai-msg-wrap">
-                <div class="ai-msg-box${isError ? '" style="color:var(--danger)' : ''}">${data.message}${actionHtml}</div>
+                <div class="ai-msg-box${isError ? '" style="color:var(--danger)' : ''}">${formatMessage(data.message)}${actionHtml}</div>
               </div>
             </div>`;
         }
-        // フロー・タイトルの更新があれば右ペインへ反映
         if (!isError) await applyAiFlowUpdate(data);
       } catch {
         const loadingEl = document.getElementById(loadingId);
@@ -866,6 +1005,13 @@ export default function Home() {
     w.__sendMessage         = sendMessage;
     w.__submitBusinessInput = submitBusinessInput;
     w.__deleteTask          = deleteTask;
+    w.__exportToCsv         = exportToCsv;
+    w.__onDragStart         = onDragStart;
+    w.__onDragOver          = onDragOver;
+    w.__onDragLeave         = onDragLeave;
+    w.__onDragEnd           = onDragEnd;
+    w.__onDrop              = onDrop;
+    w.__submitTrialResult   = submitTrialResult;
     w.__sendPreset          = (text: string) => {
       const ta = document.getElementById('chat-textarea') as HTMLTextAreaElement | null;
       if (ta) { ta.value = text; onInputChange(ta); sendMessage(); }
@@ -935,7 +1081,7 @@ export default function Home() {
       <div className="header">
         <span className="header-title">AI業務改善ワークスペース</span>
         <span className="header-spacer"></span>
-        <button className="btn ghost" style={{fontSize:'11px',padding:'4px 12px'}}>JSONエクスポート</button>
+        <button className="btn ghost" style={{fontSize:'11px',padding:'4px 12px'}} onClick={() => (window as unknown as Record<string,()=>void>).__exportToCsv?.()}>CSVエクスポート</button>
       </div>
 
       <div className="workspace">
